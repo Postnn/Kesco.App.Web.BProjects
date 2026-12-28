@@ -15,9 +15,29 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
     internal bool Starts = entry.Starts;
     internal readonly Dictionary<int,BusinessProject> Rows = [];
     internal int? Count;
+    internal bool Failed;
+    private HashSet<int>? _matches;
+    private Func<DynamicParameters,string?>? _filter;
+
+    internal async Task<bool> StillMatches(int id, CancellationToken ct)
+    {
+        if (Failed) return false;
+        if (_matches == null) return true;
+        if (!_matches.Contains(id)) return false;
+        var generation = Revision;
+        var rows = await data.Read(actor,Area,ProjectRead.Filter,ct,phrase:Applied,starts:Starts,treeFilter:_filter);
+        return generation == Revision && rows.Any(x => x.Id == id && x.Match);
+    }
     internal string Applied = "";
     internal bool Loading;
     internal int Revision;
+    private TaskCompletionSource<bool>? _expectedFilter;
+    internal Task<bool> ExpectFilter()
+    {
+        _expectedFilter?.TrySetResult(false);
+        _expectedFilter=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return _expectedFilter.Task;
+    }
     private bool _additionalRoots;
     private readonly SemaphoreSlim _writes = new(1,1);
     private string? _last;
@@ -60,6 +80,7 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
 
     private ClayTreeNode Node(BusinessProject row, ClayTreeNode? parent, bool branch=false)
     {
+        if (_matches != null) row = row with { Match = _matches.Contains(row.Id) };
         Rows[row.Id]=row;
         return new()
         {
@@ -78,6 +99,9 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
             if (_additionalRoots) { _additionalRoots=false; return new([]); }
             Revision++;
             Loading=false;
+            Failed=false;
+            _matches=null;
+            _filter=null;
             Count=null;
             Applied="";
             Rows.Clear();
@@ -90,11 +114,16 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
         {
             var rows=await data.Read(actor,Area,ProjectRead.Level,link.Token,(int)request.Parent.RawId!);
             if (generation!=Revision || link.IsCancellationRequested) return new([]);
-            return new(rows.Select(x=>Node(x,request.Parent)).ToArray());
+            var result=rows.Select(x=>Node(x,request.Parent)).ToArray();
+            await changed();
+            return new(result);
         }
         catch (OperationCanceledException) when (link.IsCancellationRequested) { return new([]); }
-        catch (Microsoft.Data.SqlClient.SqlException) { return new([]); }
-        catch (Exception ex) when (ex is FormatException or UnauthorizedAccessException) { return new([],ex.Message); }
+        catch (Exception ex) when (ex is Microsoft.Data.SqlClient.SqlException or FormatException or UnauthorizedAccessException)
+        {
+            if (generation==Revision) { Failed=true; Count=null; await changed(); }
+            return new([], "Не удалось прочитать уровень. Обновите дерево.");
+        }
     }
 
     /// <inheritdoc />
@@ -102,6 +131,9 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
     {
         if (lifetime.IsCancellationRequested) return new([]);
         var generation=++Revision;
+        var completion=_expectedFilter;
+        _expectedFilter=null;
+        var succeeded=false;
         var phrase=input();
         Loading=true;
         using var link=CancellationTokenSource.CreateLinkedTokenSource(lifetime,ct);
@@ -110,9 +142,13 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
             var rows=await data.Read(actor,Area,ProjectRead.Filter,link.Token,phrase:phrase,starts:Starts,
                 treeFilter:args=>{args.AddDynamicParams(dp);return whereClause;});
             if (generation!=Revision || link.IsCancellationRequested) return new([]);
+            Failed=false;
+            _matches=rows.Where(x=>x.Match).Select(x=>x.Id).ToHashSet();
+            _filter=args=>{args.AddDynamicParams(dp);return whereClause;};
             Applied=phrase;
             Count=rows.FirstOrDefault(x=>x.Match)?.Total??0;
             Rows.Clear();
+            succeeded=true;
             _additionalRoots=true;
             if (rows.Length==0) return new([]);
             var parents=rows.Select(x=>x.VisibleParent).ToHashSet();
@@ -121,10 +157,10 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
         catch (OperationCanceledException) when (link.IsCancellationRequested) { return new([]); }
         catch (Exception ex) when (ex is Microsoft.Data.SqlClient.SqlException or FormatException or UnauthorizedAccessException)
         {
-            if (generation==Revision) { Rows.Clear(); Count=0; _additionalRoots=true; }
-            return new([]);
+            if (generation==Revision) { Rows.Clear(); Count=null; Failed=true; _additionalRoots=false; }
+            return new([], "Поиск не выполнен. Обновите дерево, чтобы повторить чтение.");
         }
-        finally { if (generation==Revision && !lifetime.IsCancellationRequested) { Loading=false; await changed(); } }
+        finally { completion?.TrySetResult(succeeded && generation==Revision); if (generation==Revision && !lifetime.IsCancellationRequested) { Loading=false; await changed(); } }
     }
 
     /// <inheritdoc />
@@ -135,7 +171,7 @@ internal sealed class ProjectTree(ProjectDirectory data, int actor, ProjectEntry
     public async Task SaveAsync(string treeId,ClayTreeState state,CancellationToken ct=default)
     {
         if (readOnly || entry.Mode!=0 || entry.Id!=0 || entry.Selected.Length!=0 || entry.Area.Roots.Length!=0 ||
-            Area.Restricted || Count!=null || Loading || lifetime.IsCancellationRequested || expanded() is not { } open) return;
+            Area.Restricted || Failed || Count!=null || Loading || lifetime.IsCancellationRequested || expanded() is not { } open) return;
         state.ExpandedIds=[..open];
         var value=Encode(state);
         await _writes.WaitAsync(ct);

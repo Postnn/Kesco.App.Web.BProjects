@@ -33,6 +33,10 @@ window.bProjectWindow = {
         });
     },
     finish(value) {
+        if (value === null) {
+            window.close();
+            return true;
+        }
         if (this.address !== location.href || this.owner !== window.opener) return false;
         try {
             const owner = window.opener;

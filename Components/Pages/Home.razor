@@ -28,7 +28,7 @@
 @if (_standalone)
 {
     <PageTitle>Карточка бизнес-проекта</PageTitle>
-    @if (_entry != null && _user != null && _current != null)
+    @if (_entry != null && _user != null && _current != null && _notifyId==null)
     {
         <ProjectCard @key="(_current,_cardGeneration)" @ref="_card" Row="_current" Actor="_user.Id" Entry="_entry" Rights="_rights"
                      Command="Run" Saved="AfterSave" Locate="Locate" Reload="ReloadCard" Close="Close" />
@@ -196,7 +196,7 @@ else
     private bool Busy => _busy || _deliveryPending || _tree?.Loading==true;
     private bool Conflict => BranchChoice.Conflict(_marks);
     private bool Unapplied => _input.Trim()!=(_view?.QuickSearchText??"");
-    private bool CanChoose(int id) => !Busy && !Unapplied && _tree?.Rows.GetValueOrDefault(id)?.Match==true;
+    private bool CanChoose(int id) => !Busy && !Unapplied && _tree?.Failed==false && _tree?.Rows.GetValueOrDefault(id)?.Match==true;
     private bool Marked(int id) => _marks.Any(x=>x.Id==id);
     private string OrganisationTitle => !_org.Enabled?"Фильтр по организациям":_org.Ids.Count==0?"Только неиспользуемые проекты":
         (_org.All?"Все: ":"Любая: ")+_orgNames;
@@ -282,6 +282,8 @@ else
                 ()=>_view?.QuickSearchText??"",()=>ct.IsCancellationRequested?Task.CompletedTask:InvokeAsync(()=>
                 {
                     if (_view?.QuickSearchText=="" && _initial==null) _input="";
+                    if (_entry?.Mode==1 && _current!=null && _tree?.Rows.GetValueOrDefault(_current.Id) is { } updated)
+                        _current=updated;
                     UpdateLock(_locked);
                 }),ct,Config.GetValue<bool>("BProjects:ReadOnlySettings"));
             var owner=_tree;
@@ -297,7 +299,7 @@ else
                 FilterColumns=[new(){SqlName="Id",DisplayName="Код проекта",ColumnType=ColumnType.Number},
                     new(){SqlName="Name",DisplayName="Бизнес-проект",ColumnType=ColumnType.Text}],
                 ReparentNodeAsync=(node,parent)=>Move(owner,node,parent?.RawId as int?,false),
-                ReorderNodeAsync=(node,left)=>Move(owner,node,owner.Rows.Values.FirstOrDefault(x=>x.L==left)?.Id,true)
+                ReorderRelativeAsync=(node,target,anchor,after)=>Move(owner,node,anchor.RawId as int?,true,target,anchor,after)
             };
             UpdateLock(false);
             _focus=true;
@@ -312,7 +314,7 @@ else
     {
         _locked=value;
         if (_options!=null) _options.EnableDragDrop=!Picker && _rights.Edit && !Restricted && !_locked &&
-            _entry?.Area.Roots.Length==0 && _tree?.Count==null && !Unapplied;
+            _entry?.Area.Roots.Length==0 && _tree?.Failed==false && _tree.Count==null && !Unapplied;
         StateHasChanged();
     }
 
@@ -324,6 +326,7 @@ else
         try { await work(ct); }
         catch(OperationCanceledException) when(ct.IsCancellationRequested) { }
         catch(SqlException) { }
+        catch(TimeoutException) { if (!ct.IsCancellationRequested) _message="Нет подтверждения обновления дерева."; }
         catch(Exception ex) when(ex is FormatException or UnauthorizedAccessException or JSException or InvalidOperationException)
         { if (!ct.IsCancellationRequested) _message=ex is JSException?"Нет связи с окном.":ex.Message; }
         finally { if(!ct.IsCancellationRequested) { _busy=false; await InvokeAsync(StateHasChanged); } }
@@ -356,6 +359,7 @@ else
             var revision = _inputRevision;
             var owner = _tree!;
             var displayed = owner.Rows[id];
+            if (!await owner.StillMatches(id,ct)) throw new FormatException("Проект больше не соответствует фильтру. Обновите дерево.");
             var snapshot = await Data.Read(_user!.Id,owner.Area,ProjectRead.Selected,ct,
                 ids:[.._marks.Select(x=>x.Id),id]);
             if (ct.IsCancellationRequested || owner!=_tree || revision!=_inputRevision || Unapplied) return;
@@ -369,7 +373,7 @@ else
     private Task SendMany() => _entry?.Mode==2 && !Conflict ? Deliver(_marks) : Task.CompletedTask;
     private Task Deliver(BranchChoice[] rows) => Guard(async ct=>
     {
-        if (!Picker || Unapplied) return;
+        if (!Picker || Unapplied || _tree?.Failed==true) return;
         var entry=_entry!;
         var revision=_inputRevision;
         var tree=_tree;
@@ -377,6 +381,8 @@ else
         await Data.Rights(_user!.Id,ct);
         var ordered=rows.OrderBy(x=>x.Id).ToArray();
         var ids=ordered.Select(x=>x.Id).ToArray();
+        if (entry.Mode==1 && tree!=null && !await tree.StillMatches(ids.Single(),ct))
+            throw new FormatException("Проект больше не соответствует фильтру. Обновите дерево.");
         var fresh=await Data.Read(_user.Id,tree?.Area??entry.Area,ProjectRead.Selected,ct,ids:ids);
         if (ct.IsCancellationRequested || revision!=_inputRevision || generation!=tree?.Revision || Unapplied) return;
         if(!ordered.SequenceEqual(fresh.OrderBy(x=>x.Id).Select(x=>x.Choice)) || BranchChoice.Conflict(ordered))
@@ -430,11 +436,19 @@ else
     private Task ReloadCard() => _busy && !_standalone
         ? ReadCurrent(_source.Token,_card,_card?.Revision) : Refresh();
 
-    private async Task ReadCurrent(CancellationToken ct, ProjectCard? owner, int? revision)
+    private async Task ReadCurrent(CancellationToken ct, ProjectCard? owner, int? revision, bool refreshTree=true)
     {
         var access=await Data.Rights(_user!.Id,ct);
         if (ct.IsCancellationRequested || owner!=_card || revision!=owner?.Revision) return;
         _rights=access;
+        if (_entry?.Mode==2 && _marks.Length>0)
+        {
+            var marks=await Data.Read(_user.Id,_tree!.Area,ProjectRead.Selected,ct,ids:_marks.Select(x=>x.Id).ToArray());
+            if (ct.IsCancellationRequested) return;
+            var fresh=_marks.Select(x=>marks.Single(y=>x.Id==y.Id).Choice).ToArray();
+            if (!_marks.SequenceEqual(fresh)) _message="Данные выбора изменились. Проверьте подписи и подтвердите выбор.";
+            _marks=fresh;
+        }
         if (_current!=null)
         {
             BusinessProject[] rows;
@@ -442,7 +456,7 @@ else
             catch (FormatException) when (!ct.IsCancellationRequested && revision==owner?.Revision && owner==_card)
             {
                 _current=null; _card=null;
-                ReloadTree();
+                if (refreshTree) ReloadTree();
                 _message="Проект недоступен. Дерево обновлено.";
                 return;
             }
@@ -454,7 +468,7 @@ else
             _current=rows.Single();
             _cardGeneration++;
         }
-        ReloadTree();
+        if (refreshTree) ReloadTree();
     }
 
     private void Switch()
@@ -490,7 +504,7 @@ else
 
     private Task Run(ProjectAction action,int id)=>Guard(async ct=>
     {
-        if (Picker || Locked || Unapplied) return;
+        if (Picker || Locked || Unapplied || _notifyId!=null) return;
         var area=_tree?.Area??_entry!.Area;
         var rights=await Data.Rights(_user!.Id,ct);
         var row=id>0?(await Data.Read(_user.Id,area,ProjectRead.Selected,ct,ids:[id])).Single():null;
@@ -510,7 +524,7 @@ else
             if (await prompt.Result is not { Canceled:false,Data:true } || ct.IsCancellationRequested || Locked) return;
             await Data.Change(_user.Id,area,new(action,row,null,row.Name,branch),ct);
             if (ct.IsCancellationRequested) return;
-            if (_standalone) { await JS.InvokeAsync<bool>("bProjectWindow.notify",id); await JS.InvokeVoidAsync("bProjectWindow.close"); }
+            if (_standalone) { _current=null; _card=null; await AfterSave(id,true); }
             else
             {
                 if (_current!=null && branch.Any(x=>x.Id==_current.Id)) await ClearCurrent();
@@ -522,7 +536,7 @@ else
             throw new FormatException("Добавление вне области недоступно.");
         if (action!=ProjectAction.Edit && !CanCreate) throw new UnauthorizedAccessException("Создание недоступно.");
         var arg=action switch { ProjectAction.Create=>id==0?"new":"parentId", ProjectAction.Copy=>"copyID", _=>"id" };
-        var route=_entry!.Address("BProject.aspx",arg,id==0?1:id);
+        var route=(_entry! with { Area=area }).Address("BProject.aspx",arg,id==0?1:id);
         if (_standalone)
         {
             Nav.NavigateTo(Nav.GetUriWithQueryParameters(new Dictionary<string,object?>
@@ -531,7 +545,7 @@ else
         }
         if (!_windows.TryGetValue((id,action),out var owner))
         {
-            owner=DotNetObjectReference.Create(new Owner(this,ct));
+            owner=DotNetObjectReference.Create(new Owner(this,ct,id,action));
             _windows.Add((id,action),owner);
             await JS.InvokeVoidAsync("clayFormWindow.registerRefresh",ct,owner.Value.Key,owner);
         }
@@ -539,18 +553,30 @@ else
             _message="Браузер заблокировал окно проекта.";
     });
 
-    private async Task<bool> Move(ProjectTree tree,ClayTreeNode node,int? target,bool sort)
+    private async Task<bool> Move(ProjectTree tree,ClayTreeNode node,int? target,bool sort, ClayTreeNode? drop=null, ClayTreeNode? anchor=null, bool after=false)
     {
         if (tree!=_tree || Picker || Locked || Busy || Unapplied || !_options!.EnableDragDrop ||
             tree.Count!=null || Restricted || _entry!.Area.Roots.Length>0 || node.RawId is not int id || id<=0 ||
             !tree.Rows.TryGetValue(id,out var row) || target==null || target>0 && !tree.Rows.ContainsKey(target.Value)) return false;
         var destination=tree.Rows.GetValueOrDefault(target.Value);
+        var pointer=drop?.RawId is int key ? tree.Rows.GetValueOrDefault(key) : null;
+        if (row.L!=node.Left || row.R!=node.Right || sort && (pointer==null || destination==null ||
+            pointer.L!=drop!.Left || pointer.R!=drop.Right || destination.L!=anchor!.Left || destination.R!=anchor.Right))
+        {
+            ReloadTree();
+            _message="Положение узлов изменилось. Проверьте обновлённое дерево.";
+            return false;
+        }
+        var editor=_card;
+        var version=editor?.Revision;
         await Guard(async ct=>
         {
-            await Data.Change(_user!.Id,tree.Area,new(sort?ProjectAction.Sort:ProjectAction.Move,row,destination,row.Name),ct);
+            await Data.Change(_user!.Id,tree.Area,new(sort?ProjectAction.Sort:ProjectAction.Move,row,destination,row.Name)
+                { DropTarget=pointer, After=after },ct);
             if (!ct.IsCancellationRequested)
             {
-                _current=null; _card=null;
+                if (editor==_card && version==editor?.Revision && !Locked) { _current=null; _card=null; }
+                else _message="Перемещение выполнено. Ввод сохранён, проверьте карточку.";
                 ReloadTree();
                 if (destination!=null && !sort) tree.Expand(destination.Id);
             }
@@ -568,7 +594,7 @@ else
         }
         else
         {
-            var url=Nav.ToAbsoluteUri(_entry!.Address("Search.aspx","id",id)).AbsoluteUri;
+            var url=Nav.ToAbsoluteUri((_entry! with { Area=_tree?.Area??_entry!.Area }).Address("Search.aspx","id",id)).AbsoluteUri;
             if (!_standalone) Nav.NavigateTo(url,forceLoad:true);
             else if (!await Windows.OpenAsync(url,"project-search-"+id)) _message="Браузер заблокировал дерево.";
         }
@@ -580,11 +606,15 @@ else
         if (_standalone)
         {
             if (_deliveryPending) return;
+            var token=_source.Token;
+            var sender=_card;
+            var generation=_cardGeneration;
             _deliveryPending=true;
             bool notified;
             try { notified=await JS.InvokeAsync<bool>("bProjectWindow.notify",id); }
             catch(JSException) { notified=false; }
-            finally { _deliveryPending=false; }
+            finally { if (!token.IsCancellationRequested) _deliveryPending=false; }
+            if (token.IsCancellationRequested || Nav.Uri!=_address || sender!=_card || generation!=_cardGeneration) return;
             if (!notified)
             {
                 _message="Проект сохранён. Не удалось обновить исходное окно.";
@@ -593,7 +623,7 @@ else
                 return;
             }
             _notifyId=null;
-            if (close) { await Close(); return; }
+            if (close) { await JS.InvokeVoidAsync("bProjectWindow.close"); return; }
             if (_entry!.Action!=ProjectAction.Edit)
             {
                 Nav.NavigateTo(Nav.GetUriWithQueryParameters(new Dictionary<string,object?>
@@ -605,8 +635,11 @@ else
     }
 
     /// <summary>Получатель адресного обновления от карточки в данном окне.</summary>
-    public sealed class Owner(Home page,CancellationToken token)
+    public sealed class Owner(Home page,CancellationToken token,int sourceId,ProjectAction action)
     {
+        /// <summary>Прежний конструктор получателя.</summary>
+        public Owner(Home page,CancellationToken token) : this(page,token,0,ProjectAction.Edit) { }
+
         /// <summary>Одноразовый ключ привязки.</summary>
         public string Key { get; }=Guid.NewGuid().ToString("N");
         /// <summary>Принимает только действующий вызов и не сбрасывает ввод.</summary>
@@ -618,8 +651,31 @@ else
             {
                 if (token.IsCancellationRequested || page.Busy) return;
                 if(page.Locked) { page._message="Данные изменились в другом окне. Ввод сохранён."; page.StateHasChanged(); return; }
-                await page.Refresh();
-                accepted=!token.IsCancellationRequested && !page.Locked && page._message==null;
+                await page.Guard(async ct =>
+                {
+                    if (page._tree is not { } tree || page._view is not { } view || page.Unapplied) return;
+                    var input=page._inputRevision;
+                    var editor=page._card;
+                    var revision=editor?.Revision;
+                    await page.ReadCurrent(ct,editor,revision,refreshTree:false);
+                    if (ct.IsCancellationRequested || page.Locked || token.IsCancellationRequested) return;
+                    if (tree.Count==null && !view.HasActiveFilter && view.QuickSearchText.Length==0)
+                    {
+                        tree.Remember(view.ExpandedIds,page._current?.Id);
+                        tree.Expand(0);
+                        if (sourceId>0 && action==ProjectAction.Create) tree.Expand(sourceId);
+                        await view.LoadRootsAsync();
+                    }
+                    else
+                    {
+                        var read=tree.ExpectFilter();
+                        page.ReloadTree();
+                        if (!await read.WaitAsync(TimeSpan.FromSeconds(10),ct)) return;
+                        page._message="Дерево обновлено. Изменённый проект может быть вне фильтра.";
+                    }
+                    accepted=!ct.IsCancellationRequested && !token.IsCancellationRequested && !page.Locked &&
+                        tree==page._tree && !tree.Failed && !page.Unapplied && input==page._inputRevision;
+                });
             });
             return accepted;
         }

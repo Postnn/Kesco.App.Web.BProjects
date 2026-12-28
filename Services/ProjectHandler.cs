@@ -35,6 +35,9 @@ internal static class ProjectHandler
                 return value.Count switch { 0=>null,1=>value.ToString(),_=>throw new FormatException() };
             }
             var key=Get("idpage");
+            string? Field(string name) => Get(name) is { Length: >0 } value ? value : null;
+            bool SameCodes(string name, int[] expected) => Get(name) is not string raw ||
+                BranchChoice.Codes(raw).SequenceEqual(expected);
             var control=Get("ctrlid")??"tvProject";
             if(control!="tvProject") return Results.BadRequest();
             var actor=user.Id;
@@ -44,9 +47,9 @@ internal static class ProjectHandler
             {
                 if(type=="save_state") return Results.StatusCode(403);
                 var fields = new[]{"clid","id","idloc","rootids","root","parent","selectedid","selectedids",
-                    "orgList","return","search","howSearch","returnFormat","requestId","returnOrigin","returnAck","mvc","control","callbackKey","callbackUrl"};
+                    "orgList","orgMode","return","search","howSearch","returnFormat","requestId","returnOrigin","returnAck","mvc","control","callbackKey","callbackUrl"};
                 var uri=new Uri($"{request.Scheme}://{request.Host}/"+QueryString.Create(
-                    fields.Select(k=>new KeyValuePair<string,string?>(k,Get(k))).Where(pair=>pair.Value!=null)));
+                    fields.Select(k=>new KeyValuePair<string,string?>(k,k is "rootids" or "selectedids" or "return" ? Field(k) : Get(k))).Where(pair=>pair.Value!=null)));
                 entry=ProjectEntry.Parse(uri,config);
                 key=Guid.NewGuid().ToString("N");
                 cache.Set("bp:"+key,new Scope(actor,control,entry),TimeSpan.FromMinutes(20));
@@ -56,7 +59,13 @@ internal static class ProjectHandler
                 if(!Guid.TryParseExact(key,"N",out _) || !cache.TryGetValue<Scope>("bp:"+key,out var owner) ||
                     owner==null || owner.Actor!=actor || owner.Control!=control) return Results.StatusCode(403);
                 entry=owner.Entry;
-                if (new[]{"rootids","root","parent","orgList","return","selectedid","selectedids"}.Any(k=>Get(k)!=null))
+                if (!SameCodes("rootids",entry.Area.Roots) || !SameCodes("root",entry.Area.Roots) ||
+                    !SameCodes("parent",entry.Area.Roots) || !SameCodes("orgList",entry.Area.Organisations) ||
+                    !SameCodes("selectedid",entry.Selected) || !SameCodes("selectedids",entry.Selected) ||
+                    Get("return") is string mode && (mode.Length==0?"0":mode)!=entry.Mode.ToString() ||
+                    Field("orgMode") is string org && org!=(entry.Area.Organisations.Length==0 ?
+                        entry.Area.Restricted?"none":null : entry.Area.All?"all":"any") ||
+                    Field("howSearch") is string how && how!=(entry.Starts?"1":"0"))
                     return Results.BadRequest();
                 if(Get("clid") is string client && client!=entry.Clid.ToString()) return Results.BadRequest();
             }
@@ -77,9 +86,11 @@ internal static class ProjectHandler
             }
             var node=Get("nodeid") is null or "" or "#" ? 0 : int.Parse(Get("nodeid")!);
             if(node<0 || Get("ParamName") is not (null or "BProjectTreeState")) return Results.BadRequest();
-            if (Get("returnCondition")!=null || Get("where")!=null || Get("sql")!=null)
+            if (Field("returnCondition")!=null || Get("where")!=null || Get("sql")!=null)
                 return Results.BadRequest();
-            var phrase=Get("search")??Get("text")??entry.Search;
+            var phrases=new[]{Get("searchText"),Get("search"),Get("text")}.OfType<string>().Distinct().ToArray();
+            if (phrases.Length>1) return Results.BadRequest();
+            var phrase=phrases.FirstOrDefault()??entry.Search;
             var filter=Get("searchParam")=="filter" || phrase.Length>0;
             if(filter && string.IsNullOrWhiteSpace(phrase)) return Results.BadRequest();
             var ids=Get("loadId") is {Length:>0} load && load!="0"?BranchChoice.Codes(load):
@@ -109,7 +120,7 @@ internal static class ProjectHandler
                 var opened=id==0 || children.Length>0 || state.ExpandedIds!.Contains(id.ToString());
                 var leaf=row is { HasChildren:false };
                 var selected=id>0 && selectedIds.Contains(id);
-                var prefix=entry.Mode==1 && id>0
+                var prefix=entry.Mode==1 && id>0 && (!filter || row!.Match)
                     ? $"<button type=\"button\" title=\"Выбрать значение\" onclick=\"v4_returnValue({id},{WebUtility.HtmlEncode(JsonSerializer.Serialize(name))})\">←</button>" : "";
                 return new {id=id.ToString(), text=prefix+WebUtility.HtmlEncode(name), status=(string?)null,
                     state=new { opened, selected, loaded=opened || leaf },children,type=leaf?"file":"folder",
