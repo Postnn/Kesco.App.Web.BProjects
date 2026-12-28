@@ -80,11 +80,7 @@ else
                                 {
                                     <ClayButton Text="Выбрать проект" Icon="@Icons.Material.Filled.ArrowBack" OnClick="@(() => Choose(id))" />
                                 }
-                                @if (id>0 && _entry.Mode==2 && (CanChoose(id) || Marked(id)))
-                                {
-                                    <ClayCheckbox State="@Marked(id)" Disabled="@(Busy || Unapplied)" Title="@node.Text" StateChanged="@(_ => Toggle(id))" />
-                                }
-                                <span class="clay-tree-node-text" data-clay-tree-caption title="@node.Text"
+                                <span data-project-unavailable="@(id==0 || _tree.Rows.GetValueOrDefault(id)?.Match!=true && !Marked(id) ? "yes" : null)" class="clay-tree-node-text" data-clay-tree-caption title="@node.Text"
                                       @onclick="@(() => _view!.SelectNodeAsync(node))" @onclick:stopPropagation="true"
                                       @ondblclick="@(() => Choose(id))">@if (id>0){<span class="mud-text-disabled">(@id) </span>}@node.Text</span>
                                 @if (!Picker && (id>0 || CanCreate && _entry.Area.Roots.Length==0))
@@ -291,6 +287,9 @@ else
             var owner=_tree;
             _options=new()
             {
+                SelectionMode=entry.Mode==2 ? ClayTreeSelectionMode.Multiple : ClayTreeSelectionMode.Single,
+                IsChecked=node=>node.RawId is int id && Marked(id),
+                ToggleCheckedAsync=node=>node.RawId is int id && id>0 && owner==_tree ? Toggle(id) : Task.CompletedTask,
                 TreeId=$"business-projects-{user.Id}-{entry.Clid}", SelectSql="BusinessProjects",
                 HierarchyMode=ClayTreeHierarchyMode.NestedSet, Schema=new(){IdColumn="Id",TextColumn="QuickText",ParentColumn="Parent",LeftColumn="L",RightColumn="R"},
                 AccessibleLabel="Бизнес-проекты", ShowLines=true, OrderBy="L", PersistExpandedState=true,
@@ -343,17 +342,28 @@ else
         _card=null; _selection++; UpdateLock(false);
     });
 
-    private void Toggle(int id)
+    private Task Toggle(int id)
     {
-        if (_entry?.Mode!=2 || Busy || Unapplied) return;
+        if (_entry?.Mode!=2 || Busy || Unapplied) return Task.CompletedTask;
+        return Marked(id) || CanChoose(id) ? ChangeMark(id) : Task.CompletedTask;
+    }
+
+    private Task ChangeMark(int id) => Guard(async ct =>
+    {
         if (Marked(id)) _marks=_marks.Where(x=>x.Id!=id).ToArray();
-        else if (CanChoose(id))
+        else
         {
-            var next=_tree!.Rows[id].Choice.Toggle(_marks);
+            var revision = _inputRevision;
+            var owner = _tree!;
+            var displayed = owner.Rows[id];
+            var snapshot = await Data.Read(_user!.Id,owner.Area,ProjectRead.Selected,ct,
+                ids:[.._marks.Select(x=>x.Id),id]);
+            if (ct.IsCancellationRequested || owner!=_tree || revision!=_inputRevision || Unapplied) return;
+            var next=BranchChoice.ToggleSnapshot(_marks,id,snapshot.Select(x=>x.Choice),false,displayed.L,displayed.R);
             if(next.Length>1000) _message="Можно выбрать до 1000 проектов.";
             else _marks=next;
         }
-    }
+    });
 
     private Task Choose(int id) => _entry?.Mode==1 && CanChoose(id) ? Deliver([_tree!.Rows[id].Choice]) : Task.CompletedTask;
     private Task SendMany() => _entry?.Mode==2 && !Conflict ? Deliver(_marks) : Task.CompletedTask;

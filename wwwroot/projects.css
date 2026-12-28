@@ -1,3 +1,5 @@
 .project-commands:focus-within {
     opacity: 1;
 }
+
+.clay-tree-node-row:has([data-project-unavailable="yes"]) > input[type=checkbox] { display: none; }
