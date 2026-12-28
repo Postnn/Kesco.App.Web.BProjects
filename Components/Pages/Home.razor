@@ -1,0 +1,637 @@
+@page "/"
+@page "/Search"
+@page "/Search.aspx"
+@page "/BProject"
+@page "/BProject.aspx"
+@using Clayzor.Lib.Entities.Resources
+@using Clayzor.Lib.Web.Controls.Components.Tree.State
+@using Microsoft.AspNetCore.WebUtilities
+@using Dapper
+@inject NavigationManager Nav
+@inject AuthenticationStateProvider Auth
+@inject IConfiguration Config
+@inject ProjectDirectory Data
+@inject IDialogService Dialogs
+@inject ClayFormWindowService Windows
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<NavigationLock ConfirmExternalNavigation="@(_card?.Modified == true)" />
+@if (_message != null)
+{
+    <ClayAlert Severity="Severity.Warning" Message="@_message" />
+}
+@if (_notifyId is int pending)
+{
+    <ClayToolbarButton Options="_retry" OnClick="@(() => AfterSave(pending,_notifyClose))" Disabled="Busy" />
+}
+@if (_standalone)
+{
+    <PageTitle>Карточка бизнес-проекта</PageTitle>
+    @if (_entry != null && _user != null && _current != null)
+    {
+        <ProjectCard @key="(_current,_cardGeneration)" @ref="_card" Row="_current" Actor="_user.Id" Entry="_entry" Rights="_rights"
+                     Command="Run" Saved="AfterSave" Locate="Locate" Reload="ReloadCard" Close="Close" />
+    }
+}
+else
+{
+    <ClaySearchPage Title="Справочник бизнес-проектов">
+        <ClayTreePanel TreeLabel="Бизнес-проекты">
+            <Tree>
+                @if (_tree != null && _entry != null && _options != null)
+                {
+                    <div class="clay-search-toolbar territorial-search-tree-actions">
+                        <span class="clay-tree-panel-title">Бизнес-проекты</span>
+                        <div class="clay-tree-external-toolbar d-flex flex-grow-1 align-center justify-end projects-search"
+                             inert="@Locked" @oninput="Track">
+                            <ClayTreeQuickSearch Tree="_view" />
+                            <ClayButton Text="@(_tree.Starts ? "Начинается с" : "Содержит")" Icon="@(_tree.Starts ? Icons.Material.Filled.FirstPage : Icons.Material.Filled.Search)" OnClick="Switch" />
+                            <MudBadge Content="@(_view?.ActiveFilterCount??0)" Visible="@(_view?.ActiveFilterCount>0)" Color="Color.Primary" Overlap="true">
+                                <ClayButton Text="@(_view?.FilterTooltip??"Фильтр")" Icon="@Icons.Material.Filled.FilterList" OnClick="@(() => _view!.OpenFilterDialogAsync())" />
+                            </MudBadge>
+                            @if (_view?.HasActiveFilter==true)
+                            {
+                                <ClayButton Text="Удалить фильтр" Icon="@Icons.Material.Filled.Close" OnClick="@(() => _view!.ClearFilterAsync())" />
+                            }
+                            <MudBadge Content="@_org.Ids.Count" Visible="@_org.Enabled" Color="Color.Primary" Overlap="true">
+                                <ClayButton Text="@OrganisationTitle" Icon="@Icons.Material.Filled.Business" OnClick="Organisations" Disabled="_entry.Area.Restricted" />
+                            </MudBadge>
+                            @if (CanCreate && _entry.Area.Roots.Length==0)
+                            {
+                                <ClayButton Text="Новый проект" Icon="@Icons.Material.Filled.Add" OnClick="@(() => Run(ProjectAction.Create,0))" />
+                            }
+                            <ClayButton Text="Обновить дерево" Icon="@Icons.Material.Filled.Refresh" OnClick="Refresh" />
+                        </div>
+                    </div>
+                    @if (Unapplied)
+                    {
+                        <div role="status">Нажмите Enter для поиска.</div>
+                    }
+                    @if (_tree.Count is int count)
+                    {
+                        <div class="clay-search-summary" role="status">Найдено: @count. @(count>100?"Показаны первые 100. Уточните фильтр.":"")</div>
+                    }
+                    <ClayTreeView @key="_tree" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree" OnNodeClick="Select">
+                        <NodeTemplate Context="node">
+                            @if (node.RawId is int id)
+                            {
+                                @if (id>0 && _entry.Mode==1 && CanChoose(id))
+                                {
+                                    <ClayButton Text="Выбрать проект" Icon="@Icons.Material.Filled.ArrowBack" OnClick="@(() => Choose(id))" />
+                                }
+                                @if (id>0 && _entry.Mode==2 && (CanChoose(id) || Marked(id)))
+                                {
+                                    <ClayCheckbox State="@Marked(id)" Disabled="@(Busy || Unapplied)" Title="@node.Text" StateChanged="@(_ => Toggle(id))" />
+                                }
+                                <span class="clay-tree-node-text" data-clay-tree-caption title="@node.Text"
+                                      @onclick="@(() => _view!.SelectNodeAsync(node))" @onclick:stopPropagation="true"
+                                      @ondblclick="@(() => Choose(id))">@if (id>0){<span class="mud-text-disabled">(@id) </span>}@node.Text</span>
+                                @if (!Picker && (id>0 || CanCreate && _entry.Area.Roots.Length==0))
+                                {
+                                    <ClayMenu Icon="@Icons.Material.Filled.MoreVert" Class="clay-tree-node-menu project-commands" AnchorOrigin="Origin.BottomLeft" TransformOrigin="Origin.TopLeft"
+                                              Disabled="@(Busy || Unapplied)" OnBeforeOpen="@(() => CheckMenu(id))">
+                                        @if (_menuId==id)
+                                        {
+                                            @if (id>0)
+                                            {
+                                                <MudMenuItem Icon="@Icons.Material.Filled.OpenInNew" OnClick="@(() => Run(ProjectAction.Edit,id))">@(_rights.Edit && !Restricted ? "Редактировать" : "Открыть")</MudMenuItem>
+                                            }
+                                            @if (CanCreate)
+                                            {
+                                                <MudMenuItem Icon="@Icons.Material.Filled.Add" OnClick="@(() => Run(ProjectAction.Create,id))">Добавить дочерний</MudMenuItem>
+                                                @if (id>0)
+                                                {
+                                                    <MudMenuItem Icon="@Icons.Material.Filled.ContentCopy" OnClick="@(() => Run(ProjectAction.Copy,id))">Копировать</MudMenuItem>
+                                                }
+                                            }
+                                            @if (id>0 && _rights.Close && !Restricted)
+                                            {
+                                                <MudMenuItem Icon="@Icons.Material.Filled.Delete" OnClick="@(() => Run(ProjectAction.Close,id))">Удалить</MudMenuItem>
+                                            }
+                                        }
+                                    </ClayMenu>
+                                }
+                            }
+                        </NodeTemplate>
+                    </ClayTreeView>
+                }
+            </Tree>
+            <Details>
+                @if (_entry!=null && _tree!=null && _user!=null)
+                {
+                    @if (!Picker && _current!=null)
+                    {
+                        <CascadingValue Name="EntityFormActions" Value="_empty">
+                            <ProjectCard @ref="_card" @key="(_current,_cardGeneration)" Row="_current" Actor="_user.Id" Entry="@(_entry with { Area=_tree.Area })"
+                                         Rights="_rights" Embedded="true" Command="Run" Saved="AfterSave" Reload="ReloadCard"
+                                         Close="ClearCurrent" Locate="Locate" DirtyChanged="UpdateLock" />
+                        </CascadingValue>
+                    }
+                    else if (Picker)
+                    {
+                        <div class="d-flex flex-column gap-2 overflow-auto">
+                            @if (_entry.Mode==1 && _current!=null)
+                            {
+                                <MudText>@_current.Name</MudText>
+                                <ClayToolbarButton Options="_choose" Disabled="@(!CanChoose(_current.Id))" OnClick="@(() => Choose(_current.Id))" />
+                            }
+                            @if (_entry.Mode==2)
+                            {
+                                <div>Выбрано: @_marks.Length</div>
+                                @foreach (var item in _marks)
+                                {
+                                    <div class="d-flex align-center" @key="item.Id">
+                                        <ClayButton Text="Убрать из выбора" Icon="@Icons.Material.Filled.Close" Disabled="Busy" OnClick="@(() => Toggle(item.Id))" />
+                                        <span title="@item.Name">@item.Name</span>
+                                    </div>
+                                }
+                                @if (Conflict) { <span role="alert">Уберите из выбора родителя или потомка.</span> }
+                            }
+                            <ClayDialogActions OnConfirm="SendMany" ShowConfirm="@(_entry.Mode==2)" ConfirmDisabled="@(Busy || Conflict || Unapplied)"
+                                               OnCancel="Close" CancelDisabled="_busy">
+                                <Leading>
+                                    @if (_marks.Length!=0)
+                                    {
+                                        <ClayToolbarButton Options="_clear" Disabled="Busy" OnClick="@(() => { if (!Busy) _marks=[]; })" />
+                                    }
+                                </Leading>
+                            </ClayDialogActions>
+                        </div>
+                    }
+                    else { <MudText>Выберите бизнес-проект в дереве.</MudText> }
+                }
+            </Details>
+        </ClayTreePanel>
+    </ClaySearchPage>
+}
+
+@code {
+    [Inject(Key="DS_user")] private DbManager Users { get; set; } = null!;
+    private Employee? _user;
+    private ProjectEntry? _entry;
+    private ProjectTree? _tree;
+    private ClayTreeView? _view;
+    private ClayTreeOptions? _options;
+    private ProjectCard? _card;
+    private BusinessProject? _current;
+    private ProjectRights _rights = new();
+    private CancellationTokenSource _source=new();
+    private string? _address,_message,_initial;
+    private string _input="";
+    private int _cardGeneration;
+    private int _inputRevision,_menuId=-1,_selection;
+    private bool _ready,_standalone,_busy,_focus,_locked,_deliveryPending;
+    private double? _scroll;
+    private int? _notifyId;
+    private bool _notifyClose;
+    private BranchChoice[] _marks=[];
+    private ResourcePersons _org=new(false,false,[]);
+    private string _orgNames="";
+    private readonly Dictionary<(int,ProjectAction),DotNetObjectReference<Owner>> _windows=[];
+    private static readonly RenderFragment _empty=_=>{};
+    private readonly ClayToolbarButtonOptions _retry=new(){Text="Повторить уведомление",Icon=Icons.Material.Filled.Refresh};
+    private readonly ClayToolbarButtonOptions _choose=new(){Text="Выбрать",Icon=Icons.Material.Filled.ArrowBack};
+    private readonly ClayToolbarButtonOptions _clear=new(){Text="Очистить",Icon=Icons.Material.Filled.ClearAll};
+    private bool Picker => _entry is { Mode: >0 };
+    private bool Restricted => (_tree?.Area??_entry?.Area)?.Restricted==true;
+    private bool CanCreate => !Picker && !Restricted && _rights.Create;
+    private bool Locked => _locked || _card?.Modified==true;
+    private bool Busy => _busy || _deliveryPending || _tree?.Loading==true;
+    private bool Conflict => BranchChoice.Conflict(_marks);
+    private bool Unapplied => _input.Trim()!=(_view?.QuickSearchText??"");
+    private bool CanChoose(int id) => !Busy && !Unapplied && _tree?.Rows.GetValueOrDefault(id)?.Match==true;
+    private bool Marked(int id) => _marks.Any(x=>x.Id==id);
+    private string OrganisationTitle => !_org.Enabled?"Фильтр по организациям":_org.Ids.Count==0?"Только неиспользуемые проекты":
+        (_org.All?"Все: ":"Любая: ")+_orgNames;
+    private void Track(ChangeEventArgs args) { _input=args.Value?.ToString()??""; _inputRevision++; UpdateLock(_locked); }
+
+    /// <inheritdoc />
+    protected override Task OnParametersSetAsync() => _ready && _address!=Nav.Uri ? Load() : Task.CompletedTask;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if(firstRender) { _ready=true; await Load(); StateHasChanged(); }
+        else if (_scroll is double offset && _view!=null)
+        {
+            _scroll=null;
+            await JS.InvokeVoidAsync("bProjectWindow.restore",offset);
+        }
+        else if (_focus && _view!=null)
+        {
+            _focus=false;
+            if (!string.IsNullOrEmpty(_initial)) await _view.QuickSearchAsync(_initial);
+            _initial=null;
+            StateHasChanged();
+            await JS.InvokeAsync<bool>("clayGridInline.focusFirst",".projects-search input");
+        }
+    }
+
+    private async Task Load()
+    {
+        _source.Cancel();
+        _source.Dispose();
+        _source=new();
+        _cardGeneration++;
+        var ct=_source.Token;
+        _address=Nav.Uri;
+        _deliveryPending=false; _notifyId=null; _scroll=null;
+        _standalone=new Uri(_address).AbsolutePath.TrimEnd('/').Split('/').Last().ToLowerInvariant() is "bproject" or "bproject.aspx";
+        _entry=null; _tree=null; _current=null; _options=null; _view=null; _card=null;
+        _marks=[]; _message=null; _busy=false; _locked=false; _menuId=-1;
+        await Release();
+        try
+        {
+            var entry=ProjectEntry.Parse(new Uri(_address),Config,_standalone);
+            var user=_user??await Employee.GetCurrentWithRolesAsync(Users,(await Auth.GetAuthenticationStateAsync()).User.Identity?.Name,ct);
+            if(user is not { Id:>0 }) throw new UnauthorizedAccessException("Не удалось определить сотрудника.");
+            var rights=await Data.Rights(user.Id,ct);
+            var ids=entry.Selected.Append(entry.Id).Where(x=>x>0).Distinct().ToArray();
+            if (_standalone && entry.ParentId is >0) ids=[entry.ParentId.Value];
+            var path=await Data.Read(user.Id,entry.Area,ProjectRead.Path,ct,ids:ids);
+            if (ct.IsCancellationRequested) return;
+            _rights=rights; _user=user;
+            _current=path.SingleOrDefault(x=>x.Id==entry.Id);
+            if (_standalone)
+            {
+                if (entry.Action==ProjectAction.Copy && _current?.Parent!=null && _current.VisibleParent==null)
+                    throw new FormatException("Родитель копии вне доступной области.");
+                if (entry.Action!=ProjectAction.Edit && !rights.Create)
+                    throw new UnauthorizedAccessException("Нет права добавлять проекты.");
+                _current??=new() { Parent=entry.ParentId is >0 ? entry.ParentId : null,Name=entry.Text };
+                _entry=entry;
+                return;
+            }
+            var persistent=entry.Area.Roots.Length==0 && !entry.Area.Restricted && ids.Length==0 && entry.Mode==0;
+            var state=ProjectTree.Parse(persistent ? await Data.State(user.Id,entry.Clid,ct) : null);
+            if (ct.IsCancellationRequested) return;
+            if (path.Length!=0)
+            {
+                state.ExpandedIds=["0",..path.Where(x=>x.HasChildren).Select(x=>x.Id.ToString())];
+                if(entry.Id>0) state.SelectedIds=[entry.Id.ToString()];
+            }
+            if (_current==null && int.TryParse(state.SelectedIds.FirstOrDefault(),out var savedId) && savedId>0)
+            {
+                try { _current=(await Data.Read(user.Id,entry.Area,ProjectRead.Selected,ct,ids:[savedId])).Single(); }
+                catch(FormatException) { state.SelectedIds.Clear(); }
+            }
+            if(ct.IsCancellationRequested) return;
+            _entry=entry;
+            _marks=entry.Mode==2 ? entry.Selected.Select(id=>path.Single(x=>x.Id==id).Choice).ToArray():[];
+            _input=_initial=entry.Search;
+            _org=new(entry.Area.Restricted,entry.Area.All,entry.Area.Organisations);
+            _orgNames=string.Join(", ",_org.Ids.Select(x=>$"№{x}"));
+            _tree=new(Data,user.Id,entry,state,()=>ct.IsCancellationRequested?null:_view?.ExpandedIds,
+                ()=>_view?.QuickSearchText??"",()=>ct.IsCancellationRequested?Task.CompletedTask:InvokeAsync(()=>
+                {
+                    if (_view?.QuickSearchText=="" && _initial==null) _input="";
+                    UpdateLock(_locked);
+                }),ct,Config.GetValue<bool>("BProjects:ReadOnlySettings"));
+            var owner=_tree;
+            _options=new()
+            {
+                TreeId=$"business-projects-{user.Id}-{entry.Clid}", SelectSql="BusinessProjects",
+                HierarchyMode=ClayTreeHierarchyMode.NestedSet, Schema=new(){IdColumn="Id",TextColumn="QuickText",ParentColumn="Parent",LeftColumn="L",RightColumn="R"},
+                AccessibleLabel="Бизнес-проекты", ShowLines=true, OrderBy="L", PersistExpandedState=true,
+                EmptyText="Проекты не найдены.", MaxFilterRecords=100, ShowFilterToolbar=false,
+                FilterColumns=[new(){SqlName="Id",DisplayName="Код проекта",ColumnType=ColumnType.Number},
+                    new(){SqlName="Name",DisplayName="Бизнес-проект",ColumnType=ColumnType.Text}],
+                ReparentNodeAsync=(node,parent)=>Move(owner,node,parent?.RawId as int?,false),
+                ReorderNodeAsync=(node,left)=>Move(owner,node,owner.Rows.Values.FirstOrDefault(x=>x.L==left)?.Id,true)
+            };
+            UpdateLock(false);
+            _focus=true;
+        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested) { }
+        catch(SqlException) { }
+        catch(Exception ex) when(ex is FormatException or UnauthorizedAccessException)
+        { if (!ct.IsCancellationRequested) _message=ex.Message; }
+    }
+
+    private void UpdateLock(bool value)
+    {
+        _locked=value;
+        if (_options!=null) _options.EnableDragDrop=!Picker && _rights.Edit && !Restricted && !_locked &&
+            _entry?.Area.Roots.Length==0 && _tree?.Count==null && !Unapplied;
+        StateHasChanged();
+    }
+
+    private async Task Guard(Func<CancellationToken,Task> work)
+    {
+        if (Busy || _source.IsCancellationRequested || _address!=Nav.Uri) return;
+        var ct=_source.Token;
+        _busy=true; _message=null;
+        try { await work(ct); }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested) { }
+        catch(SqlException) { }
+        catch(Exception ex) when(ex is FormatException or UnauthorizedAccessException or JSException or InvalidOperationException)
+        { if (!ct.IsCancellationRequested) _message=ex is JSException?"Нет связи с окном.":ex.Message; }
+        finally { if(!ct.IsCancellationRequested) { _busy=false; await InvokeAsync(StateHasChanged); } }
+    }
+
+    private Task Select(ClayTreeNode node) => Guard(async ct=>
+    {
+        if (node.RawId is not int id || Unapplied || _tree==null || _current?.Id==id) return;
+        if (_card!=null && !await _card.Leave())
+        {
+            if (_current!=null && _view?.FindById(_current.Id.ToString()) is { } old) await _view.SelectNodeAsync(old);
+            return;
+        }
+        if(ct.IsCancellationRequested) return;
+        _current=id>0 && (!Picker || _tree.Rows.GetValueOrDefault(id)?.Match==true)?_tree.Rows.GetValueOrDefault(id):null;
+        _card=null; _selection++; UpdateLock(false);
+    });
+
+    private void Toggle(int id)
+    {
+        if (_entry?.Mode!=2 || Busy || Unapplied) return;
+        if (Marked(id)) _marks=_marks.Where(x=>x.Id!=id).ToArray();
+        else if (CanChoose(id))
+        {
+            var next=_tree!.Rows[id].Choice.Toggle(_marks);
+            if(next.Length>1000) _message="Можно выбрать до 1000 проектов.";
+            else _marks=next;
+        }
+    }
+
+    private Task Choose(int id) => _entry?.Mode==1 && CanChoose(id) ? Deliver([_tree!.Rows[id].Choice]) : Task.CompletedTask;
+    private Task SendMany() => _entry?.Mode==2 && !Conflict ? Deliver(_marks) : Task.CompletedTask;
+    private Task Deliver(BranchChoice[] rows) => Guard(async ct=>
+    {
+        if (!Picker || Unapplied) return;
+        var entry=_entry!;
+        var revision=_inputRevision;
+        var tree=_tree;
+        var generation=tree?.Revision;
+        await Data.Rights(_user!.Id,ct);
+        var ordered=rows.OrderBy(x=>x.Id).ToArray();
+        var ids=ordered.Select(x=>x.Id).ToArray();
+        var fresh=await Data.Read(_user.Id,tree?.Area??entry.Area,ProjectRead.Selected,ct,ids:ids);
+        if (ct.IsCancellationRequested || revision!=_inputRevision || generation!=tree?.Revision || Unapplied) return;
+        if(!ordered.SequenceEqual(fresh.OrderBy(x=>x.Id).Select(x=>x.Choice)) || BranchChoice.Conflict(ordered))
+            throw new FormatException("Выбор изменился. Обновите дерево и проверьте отметки.");
+        bool sent;
+        if (entry.Request!=null)
+        {
+            object value=entry.Items?ordered.Select(x=>new { value=x.Id,label=x.Name }).ToArray():
+                entry.Mode==1?ids.Single():ids;
+            sent=await JS.InvokeAsync<bool>("claySelectAdvancedSearch.returnValue",ct,entry.Request,value);
+        }
+        else if (entry.Mvc)
+            sent=await ClayDialogResult.ReturnAsync(JS,Nav,Config,ordered.Select(x=>new {value=x.Id.ToString(),label=x.Name}).ToArray(),entry.Mode==2);
+        else
+        {
+            if (ordered.Any(x=>x.Name.IndexOfAny(['\u001e','\u001f'])>=0)) throw new FormatException("Недопустимый разделитель V4.");
+            sent=await JS.InvokeAsync<bool>("bProjectWindow.finish",ct,string.Join("\u001e",ordered.Select(x=>$"{x.Id}\u001f{x.Name}")));
+        }
+        if(!ct.IsCancellationRequested && !sent) _message="Нет подтверждения от исходного окна. Повторите отправку того же выбора.";
+    });
+
+    private async Task Close()
+    {
+        if (_busy || _deliveryPending) return;
+        if (Picker && _entry!.Mvc) await ClayDialogResult.ReturnAsync(JS,Nav,Config,0,_entry.Mode==2);
+        else if (Picker && _entry!.Request==null) await JS.InvokeAsync<bool>("bProjectWindow.finish",(object?)null);
+        else await JS.InvokeVoidAsync("bProjectWindow.close");
+    }
+
+    private Task ClearCurrent() { _current=null; _card=null; UpdateLock(false); return Task.CompletedTask; }
+    private void ReloadTree()
+    {
+        if (_options==null) return;
+        if (_tree!=null && _view!=null && _tree.Count==null && !_tree.Area.Restricted)
+            _tree.Remember(_view.ExpandedIds,_current?.Id);
+        _options.RootId=++_selection;
+        UpdateLock(false);
+    }
+
+    private Task Refresh() => Guard(async ct=>
+    {
+        if (_standalone) { await Load(); await InvokeAsync(StateHasChanged); return; }
+        var editor=_card;
+        var revision=editor?.Revision;
+        _scroll=await JS.InvokeAsync<double>("bProjectWindow.scroll",ct);
+        if (ct.IsCancellationRequested || editor!=_card || revision!=editor?.Revision) return;
+        if (_locked && editor!=null && !await editor.Leave()) return;
+        await ReadCurrent(ct,editor,revision);
+    });
+
+    private Task ReloadCard() => _busy && !_standalone
+        ? ReadCurrent(_source.Token,_card,_card?.Revision) : Refresh();
+
+    private async Task ReadCurrent(CancellationToken ct, ProjectCard? owner, int? revision)
+    {
+        var access=await Data.Rights(_user!.Id,ct);
+        if (ct.IsCancellationRequested || owner!=_card || revision!=owner?.Revision) return;
+        _rights=access;
+        if (_current!=null)
+        {
+            BusinessProject[] rows;
+            try { rows=await Data.Read(_user.Id,_tree!.Area,ProjectRead.Selected,ct,ids:[_current.Id]); }
+            catch (FormatException) when (!ct.IsCancellationRequested && revision==owner?.Revision && owner==_card)
+            {
+                _current=null; _card=null;
+                ReloadTree();
+                _message="Проект недоступен. Дерево обновлено.";
+                return;
+            }
+            if (ct.IsCancellationRequested || owner!=_card || revision!=owner?.Revision)
+            {
+                if(!ct.IsCancellationRequested) _message="Данные обновились в другом окне. Текущий ввод сохранён.";
+                return;
+            }
+            _current=rows.Single();
+            _cardGeneration++;
+        }
+        ReloadTree();
+    }
+
+    private void Switch()
+    {
+        if (Busy || Locked || _tree==null) return;
+        _tree.Starts=!_tree.Starts;
+        ReloadTree();
+    }
+
+    private Task Organisations()=>Guard(async ct=>
+    {
+        if (Locked || _tree==null || _entry!.Area.Restricted) return;
+        var dialog=await Dialogs.ShowExAsync<FilterOrgs>("Организации",new DialogParameters { [nameof(FilterOrgs.Initial)]=_org },
+            new DialogOptionsEx { DragMode=MudDialogDragMode.Simple,MaxWidth=MaxWidth.Small,FullWidth=true });
+        if (await dialog.Result is not { Canceled:false,Data:FilterOrgs.Selection result } || ct.IsCancellationRequested) return;
+        _org=result.Filter; _orgNames=string.Join(", ",result.Items.Select(x=>x.Name));
+        _tree.Area=_entry.Area with { Organisations=_org.Enabled?_org.Ids.ToArray():[], All=_org.All, Filter=_org.Enabled };
+        _current=null; _card=null;
+        ReloadTree();
+    });
+    private async Task CheckMenu(int id)
+    {
+        _menuId=-1;
+        await Guard(async ct=>
+        {
+            var rights=await Data.Rights(_user!.Id,ct);
+            if(id>0) await Data.Read(_user.Id,_tree!.Area,ProjectRead.Selected,ct,ids:[id]);
+            if (ct.IsCancellationRequested) return;
+            _rights=rights;
+            _menuId=id;
+        });
+    }
+
+    private Task Run(ProjectAction action,int id)=>Guard(async ct=>
+    {
+        if (Picker || Locked || Unapplied) return;
+        var area=_tree?.Area??_entry!.Area;
+        var rights=await Data.Rights(_user!.Id,ct);
+        var row=id>0?(await Data.Read(_user.Id,area,ProjectRead.Selected,ct,ids:[id])).Single():null;
+        if(ct.IsCancellationRequested) return;
+        _rights=rights;
+        if (action==ProjectAction.Close)
+        {
+            if (!rights.Close || Restricted || row==null) throw new FormatException("Закрытие недоступно.");
+            var branch=await Data.Read(_user.Id,area,ProjectRead.Branch,ct,id);
+            if (!row.Same(branch.FirstOrDefault())) throw new FormatException("Обновите ветвь.");
+            var prompt=await Dialogs.ShowExAsync<ConfirmDialog>("Закрытие ветви",new DialogParameters
+            {
+                [nameof(ConfirmDialog.Title)]="Удалить бизнес-проект?",
+                [nameof(ConfirmDialog.Message)]=$"Будет закрыт проект «{row.Name}» и его подпроекты ({branch.Length-1}). Ссылки не изменятся.",
+                [nameof(ConfirmDialog.ConfirmText)]="Удалить"
+            },new DialogOptionsEx {DragMode=MudDialogDragMode.Simple,BackdropClick=false});
+            if (await prompt.Result is not { Canceled:false,Data:true } || ct.IsCancellationRequested || Locked) return;
+            await Data.Change(_user.Id,area,new(action,row,null,row.Name,branch),ct);
+            if (ct.IsCancellationRequested) return;
+            if (_standalone) { await JS.InvokeAsync<bool>("bProjectWindow.notify",id); await JS.InvokeVoidAsync("bProjectWindow.close"); }
+            else
+            {
+                if (_current!=null && branch.Any(x=>x.Id==_current.Id)) await ClearCurrent();
+                ReloadTree();
+            }
+            return;
+        }
+        if (action==ProjectAction.Create && id==0 && area.Roots.Length>0)
+            throw new FormatException("Добавление вне области недоступно.");
+        if (action!=ProjectAction.Edit && !CanCreate) throw new UnauthorizedAccessException("Создание недоступно.");
+        var arg=action switch { ProjectAction.Create=>id==0?"new":"parentId", ProjectAction.Copy=>"copyID", _=>"id" };
+        var route=_entry!.Address("BProject.aspx",arg,id==0?1:id);
+        if (_standalone)
+        {
+            Nav.NavigateTo(Nav.GetUriWithQueryParameters(new Dictionary<string,object?>
+                { ["id"]=null,["idloc"]=null,["copyID"]=null,["new"]=null,["parentId"]=null,["text"]=null,[arg]=id==0?1:id }));
+            return;
+        }
+        if (!_windows.TryGetValue((id,action),out var owner))
+        {
+            owner=DotNetObjectReference.Create(new Owner(this,ct));
+            _windows.Add((id,action),owner);
+            await JS.InvokeVoidAsync("clayFormWindow.registerRefresh",ct,owner.Value.Key,owner);
+        }
+        if (!await Windows.OpenAsync(Nav.ToAbsoluteUri(route).AbsoluteUri,"project-"+owner.Value.Key,ct,owner.Value.Key))
+            _message="Браузер заблокировал окно проекта.";
+    });
+
+    private async Task<bool> Move(ProjectTree tree,ClayTreeNode node,int? target,bool sort)
+    {
+        if (tree!=_tree || Picker || Locked || Busy || Unapplied || !_options!.EnableDragDrop ||
+            tree.Count!=null || Restricted || _entry!.Area.Roots.Length>0 || node.RawId is not int id || id<=0 ||
+            !tree.Rows.TryGetValue(id,out var row) || target==null || target>0 && !tree.Rows.ContainsKey(target.Value)) return false;
+        var destination=tree.Rows.GetValueOrDefault(target.Value);
+        await Guard(async ct=>
+        {
+            await Data.Change(_user!.Id,tree.Area,new(sort?ProjectAction.Sort:ProjectAction.Move,row,destination,row.Name),ct);
+            if (!ct.IsCancellationRequested)
+            {
+                _current=null; _card=null;
+                ReloadTree();
+                if (destination!=null && !sort) tree.Expand(destination.Id);
+            }
+        });
+        // Снимок сменился целиком. Старый компонент не должен перечитывать старые уровни.
+        return false;
+    }
+
+    private async Task Locate(int id)
+    {
+        if (Picker)
+        {
+            var item=(await Data.Read(_user!.Id,_entry!.Area,ProjectRead.Selected,_source.Token,ids:[id])).Single();
+            await Deliver([item.Choice]);
+        }
+        else
+        {
+            var url=Nav.ToAbsoluteUri(_entry!.Address("Search.aspx","id",id)).AbsoluteUri;
+            if (!_standalone) Nav.NavigateTo(url,forceLoad:true);
+            else if (!await Windows.OpenAsync(url,"project-search-"+id)) _message="Браузер заблокировал дерево.";
+        }
+    }
+
+    private async Task AfterSave(int id,bool close)
+    {
+        if (_source.IsCancellationRequested || Nav.Uri!=_address) return;
+        if (_standalone)
+        {
+            if (_deliveryPending) return;
+            _deliveryPending=true;
+            bool notified;
+            try { notified=await JS.InvokeAsync<bool>("bProjectWindow.notify",id); }
+            catch(JSException) { notified=false; }
+            finally { _deliveryPending=false; }
+            if (!notified)
+            {
+                _message="Проект сохранён. Не удалось обновить исходное окно.";
+                _notifyId=id; _notifyClose=close;
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+            _notifyId=null;
+            if (close) { await Close(); return; }
+            if (_entry!.Action!=ProjectAction.Edit)
+            {
+                Nav.NavigateTo(Nav.GetUriWithQueryParameters(new Dictionary<string,object?>
+                    { ["id"]=id, ["new"]=null, ["parentId"]=null, ["copyID"]=null, ["text"]=null }),replace:true);
+                return;
+            }
+        }
+        await Refresh();
+    }
+
+    /// <summary>Получатель адресного обновления от карточки в данном окне.</summary>
+    public sealed class Owner(Home page,CancellationToken token)
+    {
+        /// <summary>Одноразовый ключ привязки.</summary>
+        public string Key { get; }=Guid.NewGuid().ToString("N");
+        /// <summary>Принимает только действующий вызов и не сбрасывает ввод.</summary>
+        [JSInvokable]
+        public async Task<bool> RefreshFromChildAsync()
+        {
+            var accepted=false;
+            await page.InvokeAsync(async ()=>
+            {
+                if (token.IsCancellationRequested || page.Busy) return;
+                if(page.Locked) { page._message="Данные изменились в другом окне. Ввод сохранён."; page.StateHasChanged(); return; }
+                await page.Refresh();
+                accepted=!token.IsCancellationRequested && !page.Locked && page._message==null;
+            });
+            return accepted;
+        }
+    }
+
+    private async Task Release()
+    {
+        var old=_windows.Values.ToArray();
+        _windows.Clear();
+        foreach(var item in old)
+        {
+            try { await JS.InvokeVoidAsync("clayFormWindow.unregisterRefresh",item.Value.Key); }
+            catch(Exception e) when(e is JSException or OperationCanceledException or InvalidOperationException) { }
+            finally { item.Dispose(); }
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        _source.Cancel();
+        await Release();
+        _source.Dispose();
+    }
+}

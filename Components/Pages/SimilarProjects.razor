@@ -1,0 +1,26 @@
+<MudDialog DefaultFocus="DefaultFocus.LastChild">
+    <DialogContent>
+        <ClayErrorBar InDialog="true" />
+        <MudText>Проверьте похожие названия перед сохранением.</MudText>
+        @foreach(var item in Matches)
+        {
+            <div class="d-flex align-center gap-1">
+                <ClayToolbarButton Options="_open" OnClick="@(() => Dialog.Close(DialogResult.Ok(item.Id)))" />
+                <span>@string.Join(" / ", Rows.Where(x=>x.L<=item.L && x.R>=item.R).Select(x=>x.Name))</span>
+            </div>
+        }
+    </DialogContent>
+    <DialogActions>
+        <ClayDialogActions OnConfirm="@(() => Dialog.Close(DialogResult.Ok(0)))" ConfirmText="Другой проект"
+                           CancelText="Продолжить редактирование" OnCancel="@(() => Dialog.Cancel())" />
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = null!;
+    /// <summary>Пути совпадений.</summary>
+    [Parameter] public BusinessProject[] Rows { get; set; }=[];
+    /// <summary>Список похожих записей.</summary>
+    [Parameter] public BusinessProject[] Matches { get; set; }=[];
+    private readonly ClayToolbarButtonOptions _open=new(){Text="Это он",Icon=Icons.Material.Filled.OpenInNew};
+}

@@ -1,3 +1,5 @@
+using Kesco.App.Web.BProjects.Services;
+using SoapCore;
 using Clayzor.Lib.Entities.Tree;
 using Clayzor.Lib.Web.Controls.Components.Presence;
 using Microsoft.AspNetCore.DataProtection;
@@ -36,6 +38,11 @@ DbManager NamedDatabase(IServiceProvider scope, string name) =>
 builder.Services.AddKeyedScoped<DbManager>("DS_user", (scope, _) => NamedDatabase(scope, "DS_user"));
 builder.Services.AddKeyedScoped<DbManager>("DS_person", (scope, _) => NamedDatabase(scope, "DS_person"));
 builder.Services.AddTransient(sp => new Clayzor.Lib.Web.DBSelect.Persons.PersonSelectDataSource(NamedDatabase(sp, "DS_person")));
+builder.Services.AddScoped(sp => new Clayzor.Lib.Entities.BProjects.ProjectDirectory(
+    sp.GetRequiredKeyedService<DbManager>("DS_person"), sp.GetRequiredKeyedService<DbManager>("DS_user")));
+builder.Services.AddMemoryCache();
+builder.Services.AddSoapCore();
+builder.Services.AddScoped<IProjectSoap,ProjectSoap>();
 builder.Services.AddClayEntityPresence();
 builder.Services.AddScoped<ClayDbReconnectService>();
 builder.Services.AddScoped<ClayFormWindowService>();
@@ -85,5 +92,19 @@ app.UseAuthorization();
 if (draftSettings.Enabled)
     DraftKeyEndpoint.Map(app);
 app.MapClayDialogResult();
+app.MapMethods("/ProjectData.ashx",["GET","POST"],ProjectHandler.Handle).RequireAuthorization();
+((IEndpointRouteBuilder)app).UseSoapEndpoint<IProjectSoap>(options =>
+{
+    options.Path = "/srv.asmx";
+    options.UseLegacyWsdlNaming = true;
+    options.SoapSerializer = SoapSerializer.XmlSerializer;
+    options.EncoderOptions =
+    [
+        new SoapEncoderOptions { BindingName = "srvSoap", PortName = "srvSoap", MessageVersion = MessageVersion.Soap11 },
+        new SoapEncoderOptions { BindingName = "srvSoap12", PortName = "srvSoap12", MessageVersion = MessageVersion.CreateVersion(System.ServiceModel.EnvelopeVersion.Soap12, AddressingVersion.None) }
+    ];
+    options.HttpPostEnabled = false;
+    options.HttpsPostEnabled = false;
+});
 app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
 app.Run();

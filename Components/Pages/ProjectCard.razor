@@ -1,0 +1,240 @@
+@using Clayzor.Lib.Web.DBSelect.Persons
+@inject ProjectDirectory Data
+@inject IDialogService Dialogs
+@implements IDisposable
+
+<ClayEntityForm Loading="_busy" Changed="@(!New ? new ClayChangeInfo(Row.ChangedBy,null,Row.Stamp) : null)">
+    <Toolbar>
+        <ClayEditorToolbar Embedded="Embedded" Modified="Modified" IsNew="New" Revision="_revision"
+                           SaveBlocked="@(!Writable || _busy || _unknown || _invalidParent)"
+                           OnCommit="Save" OnReload="Reset" OnRefreshNotifications="Validate"
+                           OnEditorCancel="Cancel">
+            <BeforeOk>
+                @if (!Embedded && !New)
+                {
+                    <ClayToolbarButton Options="_locate" Disabled="@(_busy || Modified)" OnClick="@(() => Locate.InvokeAsync(Row.Id))" />
+                }
+            </BeforeOk>
+            <BeforeRefresh>
+                @if (!Embedded && !New && Entry.Mode==0 && !Entry.Area.Restricted)
+                {
+                    @if (Rights.Create)
+                    {
+                        <ClayToolbarButton Options="_child" Disabled="@(_busy || Modified)" OnClick="@(() => Command(ProjectAction.Create,Row.Id))" />
+                        <ClayToolbarButton Options="_copy" Disabled="@(_busy || Modified)" OnClick="@(() => Command(ProjectAction.Copy,Row.Id))" />
+                    }
+                    @if (Rights.Close)
+                    {
+                        <ClayToolbarButton Options="_delete" Disabled="@(_busy || Modified)" OnClick="@(() => Command(ProjectAction.Close,Row.Id))" />
+                    }
+                }
+            </BeforeRefresh>
+        </ClayEditorToolbar>
+    </Toolbar>
+    <ChildContent>
+        <ClayEditorFocusScope Label="Карточка бизнес-проекта" Ready="@_loaded" FocusOnReady="@(!Embedded && Writable)" AdvanceOnEnter="true">
+            <div class="d-flex flex-column gap-2">
+                <MudText Typo="Typo.h6">@(New ? "Новый бизнес-проект" : $"Бизнес-проект №{Row.Id}")</MudText>
+                @if (_issue!=null) { <ClayAlert Severity="Severity.Warning" Message="@_issue" /> }
+                @if (_loaded)
+                {
+                    <ClayText Options="_nameOptions" Value="@_name" ValueChanged="ChangeName" />
+                    @if (Writable)
+                    {
+                        <ClaySelect TItem="BusinessProject" TValue="int?" @key="_parents" DataSource="_parents"
+                                    Options="_parentOptions" Value="_parent" ValueChanged="ChangeParent"
+                                    Cleared="ClearParent" SelectedItemChanged="AcceptParent"
+                                    ValueSelector="@(p=>(int?)p.Id)" TextSelector="@(p=>p.Name)" />
+                    }
+                    else { <MudText>Родитель: @_parentName</MudText> }
+                    <MudText>@(_path.Length==0?_name:_path+" / "+_name)</MudText>
+                    @if (!Writable) { <MudText>Только просмотр</MudText> }
+                }
+            </div>
+        </ClayEditorFocusScope>
+    </ChildContent>
+</ClayEntityForm>
+
+@code {
+    /// <summary>Снимок источника или редактируемого узла.</summary>
+    [Parameter,EditorRequired] public BusinessProject Row { get; set; } = null!;
+    /// <summary>Сотрудник окна.</summary>
+    [Parameter] public int Actor { get; set; }
+    /// <summary>Контекст и ограничения.</summary>
+    [Parameter,EditorRequired] public ProjectEntry Entry { get; set; } = null!;
+    /// <summary>Снимок прав.</summary>
+    [Parameter,EditorRequired] public ProjectRights Rights { get; set; } = null!;
+    /// <summary>Режим правой панели.</summary>
+    [Parameter] public bool Embedded { get; set; }
+    /// <summary>Операции текущего проекта.</summary>
+    [Parameter,EditorRequired] public Func<ProjectAction,int,Task> Command { get; set; } = null!;
+    /// <summary>Подтверждённое сохранение с новым кодом.</summary>
+    [Parameter,EditorRequired] public Func<int,bool,Task> Saved { get; set; } = null!;
+    /// <summary>Адресный переход в справочник.</summary>
+    [Parameter] public EventCallback<int> Locate { get; set; }
+    /// <summary>Перечитать.</summary>
+    [Parameter] public EventCallback Reload { get; set; }
+    /// <summary>Закрыть без передачи результата.</summary>
+    [Parameter] public EventCallback Close { get; set; }
+    /// <summary>Защита дерева от изменений во время ввода.</summary>
+    [Parameter] public EventCallback<bool> DirtyChanged { get; set; }
+
+    private readonly CancellationTokenSource _life=new();
+    private readonly ClayToolbarButtonOptions _locate=new(){Text="Найти в дереве",Icon=Icons.Material.Filled.AccountTree};
+    private readonly ClayToolbarButtonOptions _child=new(){Text="Добавить дочерний",Icon=Icons.Material.Filled.Add};
+    private readonly ClayToolbarButtonOptions _copy=new(){Text="Копировать",Icon=Icons.Material.Filled.ContentCopy};
+    private readonly ClayToolbarButtonOptions _delete=new(){Text="Удалить",Icon=Icons.Material.Filled.Delete,Color=Color.Error};
+    private readonly ClayTextOptions _nameOptions=new(){Label="Название",MaxLength=50,Required=true};
+    private readonly ClaySelectOptions _parentOptions=new(){Label="Родитель",Clearable=true};
+    private ProjectParentSource _parents=null!;
+    private string _name="", _parentName="", _path="";
+    private string? _issue;
+    private int? _parent;
+    private int _revision;
+    private bool _busy,_loaded,_invalidParent,_unknown,_committed;
+    private bool New=>Entry.Action is ProjectAction.Create or ProjectAction.Copy;
+    private bool Writable=>Entry.Mode==0 && !Entry.Area.Restricted && (New?Rights.Create:Rights.Edit) && !_unknown;
+    /// <summary>Поколение ввода защищает от позднего обновления другой карточкой.</summary>
+    public int Revision => _revision;
+    /// <summary>Изменения этой карточки, включая не принятый ввод.</summary>
+    public bool Modified=>!_committed && (_invalidParent || _name!=Row.Name || _parent!=Row.Parent ||
+        New && !string.IsNullOrWhiteSpace(_name));
+
+    /// <inheritdoc />
+    protected override async Task OnInitializedAsync()
+    {
+        _name=Row.Name;
+        _parent=Row.Parent;
+        _nameOptions.ReadOnly=!Writable;
+        _parentOptions.Clearable=Entry.Area.Roots.Length==0;
+        _parents=new(Data,Actor,Entry.Area,New?0:Row.Id);
+        try { await PathAsync(); _loaded=true; }
+        catch(SqlException) { }
+        catch(FormatException) { _issue="Путь проекта недоступен."; }
+    }
+
+    private async Task PathAsync()
+    {
+        var generation=_revision;
+        var rows=_parent is int id && (Row.VisibleParent!=null || New || _parent!=Row.Parent)
+            ? await Data.Read(Actor,Entry.Area,ProjectRead.Path,_life.Token,ids:[id]) : [];
+        if (_life.IsCancellationRequested || generation!=_revision) return;
+        _parentName=rows.LastOrDefault()?.Name??(_parent==null?"Бизнес-проекты":"Вне текущей области");
+        _path=string.Join(" / ",rows.Select(x=>x.Name));
+    }
+
+    private async Task ChangeName(string? value)
+    {
+        if (_busy || !Writable) return;
+        _name=value??""; _revision++;
+        _issue=null;
+        await DirtyChanged.InvokeAsync(Modified);
+    }
+
+    private async Task ChangeParent(int? id)
+    {
+        if (_busy || !Writable) return;
+        _parent=id;
+        _invalidParent=id==null;
+        _revision++;
+        await DirtyChanged.InvokeAsync(Modified);
+    }
+
+    private Task ClearParent()=>SetParent(null);
+    private Task AcceptParent(BusinessProject? row)=>row==null?Task.CompletedTask:SetParent(row.Id);
+    private async Task SetParent(int? id)
+    {
+        if (_busy || !Writable) return;
+        _parent=id;
+        _invalidParent=id==null && Entry.Area.Roots.Length>0;
+        _revision++;
+        await DirtyChanged.InvokeAsync(Modified);
+        try { await PathAsync(); } catch(SqlException) { _invalidParent=true; }
+        catch(FormatException ex) { _invalidParent=true; _issue=ex.Message; }
+    }
+
+    private void Validate()=>_issue=string.IsNullOrWhiteSpace(_name)?"Введите название.":
+        _invalidParent?"Выберите родителя из списка или очистите поле.":null;
+
+    private async Task Save(bool close)
+    {
+        if (!Writable || _busy || !_loaded || !Modified) return;
+        Validate();
+        if (_issue!=null) return;
+        _busy=true;
+        var token=_life.Token;
+        var submitted=false;
+        try
+        {
+            var name=_name.Trim();
+            if (name.Length>50) throw new FormatException("Название должно содержать не более 50 символов.");
+            var target=_parent is int id?(await Data.Read(Actor,Entry.Area,ProjectRead.Selected,token,ids:[id])).Single():null;
+            BusinessProject[] similar=[];
+            if (New || name!=Row.Name)
+            {
+                var found=await Data.Read(Actor,Entry.Area,ProjectRead.Similar,token,phrase:name);
+                similar=found.Where(x=>x.Match && (New || x.Id!=Row.Id)).ToArray();
+                if (similar.Length>0)
+                {
+                    var dialog=await Dialogs.ShowExAsync<SimilarProjects>("Похожие проекты",
+                        new DialogParameters { [nameof(SimilarProjects.Rows)]=found, [nameof(SimilarProjects.Matches)]=similar },
+                        new DialogOptionsEx { DragMode=MudDialogDragMode.Simple,BackdropClick=false });
+                    var result=await dialog.Result;
+                    if (result is not { Canceled:false,Data:int chosen } || token.IsCancellationRequested) return;
+                    if (chosen>0)
+                    {
+                        var check=(await Data.Read(Actor,Entry.Area,ProjectRead.Selected,token,ids:[chosen])).Single();
+                        if (!similar.Any(x=>x.Same(check))) throw new FormatException("Выбранный проект изменился.");
+                        await Locate.InvokeAsync(chosen);
+                        return;
+                    }
+                }
+            }
+            var change=new ProjectChange(Entry.Action,Entry.Action==ProjectAction.Create?null:Row,target,name,
+                Duplicates:similar.Select(x=>x.Id).ToArray());
+            token.ThrowIfCancellationRequested();
+            submitted=true;
+            var saved=await Data.Change(Actor,Entry.Area,change,token);
+            if (token.IsCancellationRequested) return;
+            _unknown=_committed=true;
+            await DirtyChanged.InvokeAsync(false);
+            await Saved(saved,close);
+        }
+        catch (OperationCanceledException) when(token.IsCancellationRequested) { }
+        catch (Exception ex) when(ex is FormatException or UnauthorizedAccessException) { _issue=ex.Message; }
+        catch (SqlException) { _unknown=submitted; }
+        catch (Exception ex) when(ex is InvalidOperationException or JSException)
+        { _unknown=submitted; _issue="Проверьте результат операции перед повтором."; }
+        finally { _busy=false; }
+    }
+
+    private async Task Reset()
+    {
+        if (_busy) return;
+        if (_unknown && New) { _issue="Сначала проверьте результат создания в дереве."; return; }
+        await DirtyChanged.InvokeAsync(false);
+        await Reload.InvokeAsync();
+    }
+
+    /// <summary>Дожидается решения владельца ввода до перехода на другой узел.</summary>
+    public async Task<bool> Leave()
+    {
+        if (_busy) return false;
+        if (!Modified) return true;
+        var revision=_revision;
+        var dialog=await Dialogs.ShowExAsync<ClayEditorCancelDialog>("Несохранённые изменения",
+            new DialogParameters { [nameof(ClayEditorCancelDialog.AllowReset)]=!_unknown },
+            new DialogOptionsEx { DragMode=MudDialogDragMode.Simple,BackdropClick=false });
+        var result=await dialog.Result;
+        if (_life.IsCancellationRequested || revision!=_revision || result is not { Canceled:false,Data:ClayEditorCancelChoice choice }) return false;
+        if (choice==ClayEditorCancelChoice.ResetAndStay) await Reset();
+        return choice==ClayEditorCancelChoice.CloseWithoutSaving;
+    }
+    private async Task Cancel()
+    {
+        if (await Leave()) { await DirtyChanged.InvokeAsync(false); await Close.InvokeAsync(); }
+    }
+
+    /// <inheritdoc />
+    public void Dispose() { _life.Cancel(); _life.Dispose(); }
+}
