@@ -10,13 +10,13 @@
                            OnCommit="Save" OnReload="Reset" OnRefreshNotifications="Validate"
                            OnEditorCancel="Cancel">
             <BeforeOk>
-                @if (!Embedded && !New)
+                @if (!Embedded && !Modal && !New)
                 {
                     <ClayToolbarButton Options="_locate" Disabled="@(_busy || Modified)" OnClick="@(() => Locate.InvokeAsync(Row.Id))" />
                 }
             </BeforeOk>
             <BeforeRefresh>
-                @if (!Embedded && !New && Entry.Mode==0 && !Entry.Area.Restricted)
+                @if (!Embedded && !Modal && !New && Entry.Mode==0 && !Entry.Area.Restricted)
                 {
                     @if (Rights.Create)
                     {
@@ -32,7 +32,7 @@
         </ClayEditorToolbar>
     </Toolbar>
     <ChildContent>
-        <ClayEditorFocusScope Label="Карточка бизнес-проекта" Ready="@_loaded" FocusOnReady="@(!Embedded && Writable)" AdvanceOnEnter="true">
+        <ClayEditorFocusScope Label="Карточка бизнес-проекта" Ready="@_loaded" FocusOnReady="@((!Embedded || Modal) && Writable)" AdvanceOnEnter="true">
             <div class="d-flex flex-column gap-2">
                 <MudText Typo="Typo.h6">@(New ? "Новый бизнес-проект" : $"Бизнес-проект №{Row.Id}")</MudText>
                 @if (_issue!=null) { <ClayAlert Severity="Severity.Warning" Message="@_issue" /> }
@@ -66,6 +66,8 @@
     [Parameter,EditorRequired] public ProjectRights Rights { get; set; } = null!;
     /// <summary>Режим правой панели.</summary>
     [Parameter] public bool Embedded { get; set; }
+    /// <summary>Полная карточка внутри модального диалога.</summary>
+    [Parameter] public bool Modal { get; set; }
     /// <summary>Операции текущего проекта.</summary>
     [Parameter,EditorRequired] public Func<ProjectAction,int,Task> Command { get; set; } = null!;
     /// <summary>Подтверждённое сохранение с новым кодом.</summary>
@@ -93,7 +95,8 @@
     private int _revision;
     private bool _busy,_loaded,_invalidParent,_unknown,_committed;
     private bool New=>Entry.Action is ProjectAction.Create or ProjectAction.Copy;
-    private bool Writable=>Entry.Mode==0 && !Entry.Area.Restricted && (New?Rights.Create:Rights.Edit) && !_unknown;
+    private bool AreaRootReadOnly=>!New && Entry.Area.Roots.Length>0 && Row.Parent!=null && Row.VisibleParent==null;
+    private bool Writable=>Entry.Mode==0 && !Entry.Area.Restricted && !AreaRootReadOnly && (New?Rights.Create:Rights.Edit) && !_unknown;
     /// <summary>Поколение ввода защищает от позднего обновления другой карточкой.</summary>
     public int Revision => _revision;
     /// <summary>Изменения этой карточки, включая не принятый ввод.</summary>

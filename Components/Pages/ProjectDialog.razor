@@ -1,0 +1,102 @@
+@inject ProjectDirectory Data
+@implements IDisposable
+
+<MudDialog DefaultFocus="DefaultFocus.FirstChild">
+    <DialogContent>
+        <ClayErrorBar InDialog="true" />
+        @if (_issue != null)
+        {
+            <ClayAlert Severity="Severity.Warning" Message="@_issue" />
+        }
+        <ProjectCard @key="_generation" Row="_row" Actor="Actor" Entry="_entry" Rights="Rights" Modal="true"
+                     Command="Command" Saved="Saved" Locate="Locate" Reload="Reload" Close="Close" />
+    </DialogContent>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = null!;
+    /// <summary>Исходная запись или родитель новой записи.</summary>
+    [Parameter, EditorRequired] public BusinessProject Row { get; set; } = null!;
+    /// <summary>Сотрудник, от имени которого выполняется операция.</summary>
+    [Parameter] public int Actor { get; set; }
+    /// <summary>Контекст области и операции.</summary>
+    [Parameter, EditorRequired] public ProjectEntry Entry { get; set; } = null!;
+    /// <summary>Права, проверенные перед открытием диалога.</summary>
+    [Parameter, EditorRequired] public ProjectRights Rights { get; set; } = null!;
+    /// <summary>Обновляет дерево после подтверждённой записи.</summary>
+    [Parameter, EditorRequired] public Func<int, int?, Task> Changed { get; set; } = null!;
+
+    private readonly CancellationTokenSource _life = new();
+    /// <summary>Результат диалога: сохранённый или выбранный существующий проект.</summary>
+    public sealed record Outcome(int Id, bool Locate, bool NeedsRefresh = false);
+    private BusinessProject _row = null!;
+    private BusinessProject _initial = null!;
+    private ProjectEntry _entry = null!;
+    private int _generation;
+    private string? _issue;
+
+    /// <inheritdoc />
+    protected override void OnInitialized()
+    {
+        _row = _initial = Row;
+        _entry = Entry;
+    }
+
+    private Task Command(ProjectAction action, int id) => Task.CompletedTask;
+
+    private async Task Saved(int id, bool close)
+    {
+        try
+        {
+            var fresh = (await Data.Read(Actor, _entry.Area, ProjectRead.Selected, _life.Token, ids: [id])).Single();
+            _row = _initial = fresh;
+            _entry = _entry with { Id = id, Action = ProjectAction.Edit, ParentId = null };
+            await Changed(id, fresh.Parent);
+            if (close)
+                Dialog.Close(DialogResult.Ok(new Outcome(id, false)));
+            else
+            {
+                _generation++;
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (Exception error) when (error is SqlException or FormatException or InvalidOperationException)
+        {
+            Dialog.Close(DialogResult.Ok(new Outcome(id, false, true)));
+        }
+    }
+
+    private Task Locate(int id)
+    {
+        Dialog.Close(DialogResult.Ok(new Outcome(id, true)));
+        return Task.CompletedTask;
+    }
+
+    private async Task Reload()
+    {
+        _issue = null;
+        try
+        {
+            _row = _entry.Action is ProjectAction.Create or ProjectAction.Copy ? _initial :
+                (await Data.Read(Actor, _entry.Area, ProjectRead.Selected, _life.Token, ids: [_row.Id])).Single();
+            _generation++;
+        }
+        catch (SqlException) { }
+        catch (FormatException error) { _issue = error.Message; }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+    }
+
+    private Task Close()
+    {
+        Dialog.Cancel();
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _life.Cancel();
+        _life.Dispose();
+    }
+}
